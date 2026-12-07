@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from promolift import best_discount, fit_all, fit_elasticity, plan_budget, profit_change, t_critical, units_multiplier  # noqa: E402
+from promolift import best_discount, fit_all, fit_elasticity, plan_budget, profit_change, read_margins, t_critical, units_multiplier  # noqa: E402
 
 SALES = ROOT / "examples" / "sales.csv"
 TRUE = {
@@ -132,6 +132,61 @@ class Planning(unittest.TestCase):
         plan = plan_budget(self.fits, 0)
         self.assertTrue(all(line.discount == 0 for line in plan.lines))
         self.assertTrue(math.isclose(plan.extra_profit, 0, abs_tol=1e-9))
+
+
+class Margins(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.dir))
+
+    def write(self, name, text):
+        path = self.dir / name
+        path.write_text(text)
+        return path
+
+    def twins(self):
+        prices = [100, 95, 90, 85, 80, 75, 70, 65]
+        rows = "".join(f"{sku},{w},{p},{50 * (p / 100) ** -4}\n" for sku in ("a", "b") for w, p in enumerate(prices))
+        return rows
+
+    def test_same_elasticity_different_margin_gets_a_different_discount(self):
+        sales = self.write("s.csv", "sku,week,price,units,margin\n" + "".join(
+            line + ("," + ("0.5" if line.startswith("a") else "0.3")) + "\n" for line in self.twins().splitlines()))
+        fits, _ = fit_all(sales)
+        self.assertAlmostEqual(fits[0].elasticity, fits[1].elasticity, places=6)
+        plan = plan_budget(fits, 100_000, 0.3, 0.4, read_margins(sales))
+        by_sku = {line.sku: line for line in plan.lines}
+        self.assertGreater(by_sku["a"].discount, by_sku["b"].discount)
+        self.assertEqual(best_discount(-4, 0.3), by_sku["b"].discount)
+
+    def test_products_without_a_margin_use_the_default(self):
+        sales = self.write("s.csv", "sku,week,price,units,margin\na,1,10,5,0.4\nb,1,10,5,\n")
+        self.assertEqual(read_margins(sales), {"a": 0.4})
+
+    def test_a_margins_file_overrides_the_sales_column(self):
+        sales = self.write("s.csv", "sku,week,price,units,margin\na,1,10,5,0.4\nb,1,10,5,0.2\n")
+        other = self.write("m.csv", "sku,margin\na,0.6\n")
+        self.assertEqual(read_margins(sales, other), {"a": 0.6, "b": 0.2})
+
+    def test_bad_margins_are_refused(self):
+        sales = self.write("s.csv", "sku,week,price,units,margin\na,1,10,5,1.5\n")
+        with self.assertRaises(ValueError):
+            read_margins(sales)
+        conflict = self.write("c.csv", "sku,week,price,units,margin\na,1,10,5,0.3\na,2,9,6,0.4\n")
+        with self.assertRaises(ValueError):
+            read_margins(conflict)
+        with self.assertRaises(ValueError):
+            read_margins(None, self.write("n.csv", "sku,cost\na,3\n"))
+
+    def test_the_command_line_uses_margins_from_a_file(self):
+        base = self.write("s.csv", "sku,week,price,units\n" + self.twins())
+        margins = self.write("m.csv", "sku,margin\na,0.5\n")
+        result = subprocess.run([sys.executable, "-m", "promolift.cli", "fit", str(base), "--margins", str(margins), "--format", "json"],
+                                capture_output=True, text=True, cwd=ROOT, env={"PYTHONPATH": str(ROOT / "src")})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        best = {p["sku"]: p["best_discount"] for p in json.loads(result.stdout)["products"]}
+        self.assertGreater(best["a"], best["b"])
 
 
 class CommandLine(unittest.TestCase):

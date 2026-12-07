@@ -114,3 +114,40 @@ def fit_all(path: str | Path) -> tuple[list[Elasticity], list[str]]:
         except ValueError as problem:
             skipped.append(str(problem))
     return sorted(fits, key=lambda fit: fit.elasticity), skipped
+
+
+def _check_margin(where: str, value: float) -> float:
+    if not 0 < value < 1:
+        raise ValueError(f"{where}: margin must be between 0 and 1, got {value:g}")
+    return value
+
+
+def _read_rows(path: str | Path, required: set[str]) -> list[dict[str, str]]:
+    with open(path, newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle)
+        names = {name.strip().lower() for name in (reader.fieldnames or [])}
+        if required - names:
+            raise ValueError(f"{path}: missing column(s): {', '.join(sorted(required - names))}")
+        return [{key.strip().lower(): (value or "").strip() for key, value in row.items() if key} for row in reader]
+
+
+def read_margins(sales: str | Path | None = None, margins: str | Path | None = None) -> dict[str, float]:
+    """Per-product margins: an optional `margin` column in the sales file, and an optional file
+    with the columns sku and margin. The separate file wins. Products with no margin are left out,
+    so the caller's default applies to them.
+    """
+    found: dict[str, float] = {}
+    if sales is not None:
+        with open(sales, newline="", encoding="utf-8-sig") as handle:
+            has_column = "margin" in {name.strip().lower() for name in (csv.DictReader(handle).fieldnames or [])}
+        if has_column:
+            for row in _read_rows(sales, {"sku"}):
+                if row.get("sku") and row.get("margin"):
+                    value = _check_margin(f"{sales}: {row['sku']}", float(row["margin"]))
+                    if found.setdefault(row["sku"], value) != value:
+                        raise ValueError(f"{sales}: {row['sku']} has more than one margin")
+    if margins is not None:
+        for row in _read_rows(margins, {"sku", "margin"}):
+            if row.get("sku") and row.get("margin"):
+                found[row["sku"]] = _check_margin(f"{margins}: {row['sku']}", float(row["margin"]))
+    return found

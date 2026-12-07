@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 
-from .elasticity import fit_all
+from .elasticity import fit_all, read_margins
 from .plan import best_discount, plan_budget
 
 FORMATS = ["text", "markdown", "json"]
@@ -25,20 +25,21 @@ def _markdown(headers: list[str], rows: list[list[str]]) -> str:
 
 def _fit(args: argparse.Namespace) -> int:
     fits, skipped = fit_all(args.sales)
+    margins = read_margins(args.sales, args.margins)
     for note in skipped:
         print(f"skipped: {note}", file=sys.stderr)
     if args.format == "json":
         records = [
             {"sku": fit.sku, "elasticity": fit.elasticity, "low": fit.low, "high": fit.high, "std_error": fit.std_error,
              "r_squared": fit.r_squared, "weeks": fit.observations,
-             "best_discount": best_discount(fit.elasticity, args.margin), "reliable": fit.reliable}
+             "best_discount": best_discount(fit.elasticity, margins.get(fit.sku, args.margin)), "reliable": fit.reliable}
             for fit in fits
         ]
         print(json.dumps({"products": records, "skipped": skipped}, indent=2))
         return 0
     rows = [
         [fit.sku, f"{fit.elasticity:.2f} ({fit.low:.1f} to {fit.high:.1f})", f"{fit.r_squared:.2f}", str(fit.observations),
-         f"{best_discount(fit.elasticity, args.margin):.0%}",
+         f"{best_discount(fit.elasticity, margins.get(fit.sku, args.margin)):.0%}",
          "yes" if fit.reliable else "check"]
         for fit in fits
     ]
@@ -49,6 +50,7 @@ def _fit(args: argparse.Namespace) -> int:
 
 def _plan(args: argparse.Namespace) -> int:
     fits, skipped = fit_all(args.sales)
+    margins = read_margins(args.sales, args.margins)
     usable = [fit for fit in fits if fit.reliable]
     for fit in fits:
         if not fit.reliable:
@@ -58,7 +60,7 @@ def _plan(args: argparse.Namespace) -> int:
     if not usable:
         print("No product has a fit reliable enough to plan with.", file=sys.stderr)
         return 1
-    plan = plan_budget(usable, args.budget, args.margin, args.max_discount)
+    plan = plan_budget(usable, args.budget, args.margin, args.max_discount, margins)
     if args.format == "json":
         document = {
             "lines": [
@@ -100,15 +102,17 @@ def main(argv: list[str] | None = None) -> int:
 
     fit = commands.add_parser("fit", help="estimate price elasticity for every product in a sales file")
     fit.add_argument("sales", help="CSV with the columns sku, price, units")
-    fit.add_argument("--margin", type=float, default=0.3, help="share of the regular price that is profit (default 0.3)")
+    fit.add_argument("--margin", type=float, default=0.3, help="share of the regular price that is profit, for products with no margin of their own (default 0.3)")
+    fit.add_argument("--margins", help="CSV with the columns sku, margin; overrides a margin column in the sales file")
     fit.add_argument("--format", choices=FORMATS, default="text", help="text, markdown or json (default text)")
     fit.set_defaults(run=_fit)
 
     plan = commands.add_parser("plan", help="spend a weekly promo budget where it earns the most")
     plan.add_argument("sales", help="CSV with the columns sku, price, units")
     plan.add_argument("--budget", type=float, required=True, help="discount money available per week")
-    plan.add_argument("--margin", type=float, default=0.3, help="share of the regular price that is profit (default 0.3)")
+    plan.add_argument("--margin", type=float, default=0.3, help="share of the regular price that is profit, for products with no margin of their own (default 0.3)")
     plan.add_argument("--max-discount", type=float, default=0.4, help="deepest discount allowed (default 0.4)")
+    plan.add_argument("--margins", help="CSV with the columns sku, margin; overrides a margin column in the sales file")
     plan.add_argument("--format", choices=FORMATS, default="text", help="text, markdown or json (default text)")
     plan.set_defaults(run=_plan)
 

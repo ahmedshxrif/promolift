@@ -76,24 +76,31 @@ def _figures(fit: Elasticity, margin: float, discount: float) -> tuple[float, fl
     return spend, units - fit.base_units, extra_profit
 
 
-def _even_split(fits: list[Elasticity], margin: float, budget: float, max_discount: float) -> float:
+def _margin_of(fit: Elasticity, margin: float, margins: dict[str, float] | None) -> float:
+    """The product's own margin if it has one, otherwise the shared default."""
+    return (margins or {}).get(fit.sku, margin)
+
+
+def _even_split(fits: list[Elasticity], margin: float, budget: float, max_discount: float,
+                margins: dict[str, float] | None = None) -> float:
     """Extra profit when one shared discount is chosen so that total spend just fits the budget."""
     low, high = 0.0, max_discount
     for _ in range(40):
         middle = (low + high) / 2
-        if sum(_figures(fit, margin, middle)[0] for fit in fits) > budget:
+        if sum(_figures(fit, _margin_of(fit, margin, margins), middle)[0] for fit in fits) > budget:
             high = middle
         else:
             low = middle
-    return sum(_figures(fit, margin, low)[2] for fit in fits)
+    return sum(_figures(fit, _margin_of(fit, margin, margins), low)[2] for fit in fits)
 
 
-def plan_budget(fits: list[Elasticity], budget: float, margin: float = 0.3, max_discount: float = 0.4) -> Plan:
+def plan_budget(fits: list[Elasticity], budget: float, margin: float = 0.3, max_discount: float = 0.4,
+                margins: dict[str, float] | None = None) -> Plan:
     """Spend a weekly promo budget where it earns the most.
 
     Starting from no discount anywhere, give the next percentage point to whichever product earns
     the most extra profit per unit of budget, and stop when the budget runs out or when no further
-    discount adds profit.
+    discount adds profit. `margins` gives a margin per sku; `margin` covers the rest.
     """
     discounts = {fit.sku: 0.0 for fit in fits}
     spent = 0.0
@@ -101,10 +108,11 @@ def plan_budget(fits: list[Elasticity], budget: float, margin: float = 0.3, max_
         best = None
         for fit in fits:
             now = discounts[fit.sku]
+            own = _margin_of(fit, margin, margins)
             if now + STEP > max_discount + 1e-9:
                 continue
-            spend_now, _, profit_now = _figures(fit, margin, now)
-            spend_next, _, profit_next = _figures(fit, margin, now + STEP)
+            spend_now, _, profit_now = _figures(fit, own, now)
+            spend_next, _, profit_next = _figures(fit, own, now + STEP)
             extra_spend, extra_profit = spend_next - spend_now, profit_next - profit_now
             if extra_profit <= 0 or extra_spend <= 0 or spent + extra_spend > budget:
                 continue
@@ -118,7 +126,7 @@ def plan_budget(fits: list[Elasticity], budget: float, margin: float = 0.3, max_
 
     lines = []
     for fit in fits:
-        spend, extra_units, extra_profit = _figures(fit, margin, discounts[fit.sku])
+        spend, extra_units, extra_profit = _figures(fit, _margin_of(fit, margin, margins), discounts[fit.sku])
         lines.append(Line(fit.sku, discounts[fit.sku], spend, extra_units, extra_profit))
     lines.sort(key=lambda line: line.extra_profit, reverse=True)
     return Plan(
@@ -126,5 +134,5 @@ def plan_budget(fits: list[Elasticity], budget: float, margin: float = 0.3, max_
         budget=budget,
         spend=sum(line.spend for line in lines),
         extra_profit=sum(line.extra_profit for line in lines),
-        even_split_profit=_even_split(fits, margin, budget, max_discount),
+        even_split_profit=_even_split(fits, margin, budget, max_discount, margins),
     )

@@ -79,6 +79,14 @@ dryer-heat-pump     -0.66 (-0.9 to -0.5)    0.66  26     0%             yes
 
 **Step 2: plan.** `promolift plan sales.csv --budget 20000` gives the table at the top. Options: `--margin 0.3` (share of the price that is profit) and `--max-discount 0.4`.
 
+**Margins per product.** One margin for everything is a simplification. Add a `margin` column to the sales file, or pass `--margins margins.csv` (columns `sku,margin`) to `fit` or `plan`. The separate file wins over the column. Any product with no margin of its own uses `--margin`. A margin must be between 0 and 1, and a product can't have two different margins in the sales file.
+
+```csv
+sku,margin
+fridge-family-650,0.35
+dryer-heat-pump,0.22
+```
+
 **Step 3: export.** Both commands take `--format text|markdown|json`. Text is the default. Warnings still go to stderr, so the output on stdout stays clean.
 
 Markdown, for a report:
@@ -133,7 +141,7 @@ The sample data in `examples/` is generated from six products with known elastic
 | dryer-heat-pump | -0.6 | -0.66 |
 
 ```bash
-python -m unittest discover -s tests   # 27 tests
+python -m unittest discover -s tests   # 32 tests
 ```
 
 ## Limits, plainly
