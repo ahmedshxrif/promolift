@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 
-from .elasticity import fit_all, read_margins
+from .elasticity import fit_all, read_margins, read_weeks
 from .plan import best_discount, plan_budget
 
 FORMATS = ["text", "markdown", "json"]
@@ -23,15 +23,27 @@ def _markdown(headers: list[str], rows: list[list[str]]) -> str:
     return "\n".join([line(headers), line(["---"] * len(headers)), *(line(row) for row in rows)])
 
 
+def _report_flagged(args: argparse.Namespace, fits: list) -> None:
+    """Say on stderr which weeks look like stock-outs, so stdout stays clean."""
+    weeks = read_weeks(args.sales)
+    for fit in fits:
+        if not fit.flagged:
+            continue
+        names = ", ".join(weeks[fit.sku][i] for i in fit.flagged if i < len(weeks[fit.sku]))
+        action = "left out of the fit" if fit.dropped else "kept (use --drop-outliers to leave out)"
+        print(f"flagged: {fit.sku} week {names} sits far from the fitted line; {action}", file=sys.stderr)
+
+
 def _fit(args: argparse.Namespace) -> int:
-    fits, skipped = fit_all(args.sales)
+    fits, skipped = fit_all(args.sales, args.drop_outliers)
     margins = read_margins(args.sales, args.margins)
     for note in skipped:
         print(f"skipped: {note}", file=sys.stderr)
+    _report_flagged(args, fits)
     if args.format == "json":
         records = [
             {"sku": fit.sku, "elasticity": fit.elasticity, "low": fit.low, "high": fit.high, "std_error": fit.std_error,
-             "r_squared": fit.r_squared, "weeks": fit.observations,
+             "r_squared": fit.r_squared, "weeks": fit.observations, "flagged_weeks": len(fit.flagged), "dropped_weeks": fit.dropped,
              "best_discount": best_discount(fit.elasticity, margins.get(fit.sku, args.margin)), "reliable": fit.reliable}
             for fit in fits
         ]
@@ -49,7 +61,7 @@ def _fit(args: argparse.Namespace) -> int:
 
 
 def _plan(args: argparse.Namespace) -> int:
-    fits, skipped = fit_all(args.sales)
+    fits, skipped = fit_all(args.sales, args.drop_outliers)
     margins = read_margins(args.sales, args.margins)
     usable = [fit for fit in fits if fit.reliable]
     for fit in fits:
@@ -57,6 +69,7 @@ def _plan(args: argparse.Namespace) -> int:
             print(f"left out: {fit.sku} (the fit is too weak to act on)", file=sys.stderr)
     for note in skipped:
         print(f"skipped: {note}", file=sys.stderr)
+    _report_flagged(args, fits)
     if not usable:
         print("No product has a fit reliable enough to plan with.", file=sys.stderr)
         return 1
@@ -105,6 +118,7 @@ def main(argv: list[str] | None = None) -> int:
     fit.add_argument("--margin", type=float, default=0.3, help="share of the regular price that is profit, for products with no margin of their own (default 0.3)")
     fit.add_argument("--margins", help="CSV with the columns sku, margin; overrides a margin column in the sales file")
     fit.add_argument("--format", choices=FORMATS, default="text", help="text, markdown or json (default text)")
+    fit.add_argument("--drop-outliers", action="store_true", help="leave out weeks far from the fitted line (likely stock-outs) and fit again")
     fit.set_defaults(run=_fit)
 
     plan = commands.add_parser("plan", help="spend a weekly promo budget where it earns the most")
@@ -114,6 +128,7 @@ def main(argv: list[str] | None = None) -> int:
     plan.add_argument("--max-discount", type=float, default=0.4, help="deepest discount allowed (default 0.4)")
     plan.add_argument("--margins", help="CSV with the columns sku, margin; overrides a margin column in the sales file")
     plan.add_argument("--format", choices=FORMATS, default="text", help="text, markdown or json (default text)")
+    plan.add_argument("--drop-outliers", action="store_true", help="leave out weeks far from the fitted line (likely stock-outs) and fit again")
     plan.set_defaults(run=_plan)
 
     args = parser.parse_args(argv)

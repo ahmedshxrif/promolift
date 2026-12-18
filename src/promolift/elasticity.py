@@ -53,6 +53,10 @@ class Elasticity:
     """Lower end of the 95% range for the elasticity."""
     high: float = 0.0
     """Upper end of the 95% range for the elasticity."""
+    flagged: tuple[int, ...] = ()
+    """Positions (0-based, in the order given) of weeks that sit far from the fitted line."""
+    dropped: int = 0
+    """How many of the flagged weeks were left out of this fit."""
 
     @property
     def reliable(self) -> bool:
@@ -60,30 +64,76 @@ class Elasticity:
         return self.observations >= 8 and self.r_squared >= 0.5 and self.elasticity < 0
 
 
-def fit_elasticity(sku: str, prices: Iterable[float], units: Iterable[float]) -> Elasticity:
-    """Fit one product. `prices` and `units` are matching weekly observations."""
-    points = [(p, u) for p, u in zip(prices, units) if p > 0 and u > 0]
-    if len(points) < 3:
-        raise ValueError(f"{sku}: need at least 3 weeks with sales, got {len(points)}")
-    xs = [math.log(p) for p, _ in points]
-    ys = [math.log(u) for _, u in points]
-    n = len(points)
+def _line(xs: list[float], ys: list[float]) -> tuple[float, float, float, float]:
+    """Least squares through the points: slope, intercept, residual sum and spread of x."""
+    n = len(xs)
     mean_x, mean_y = sum(xs) / n, sum(ys) / n
     spread_x = sum((x - mean_x) ** 2 for x in xs)
-    if spread_x < 1e-9:
-        raise ValueError(f"{sku}: the price never changed, so elasticity cannot be measured")
     slope = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / spread_x
     intercept = mean_y - slope * mean_x
-    total = sum((y - mean_y) ** 2 for y in ys)
     residual = sum((y - (intercept + slope * x)) ** 2 for x, y in zip(xs, ys))
+    return slope, intercept, residual, spread_x
+
+
+# A week is flagged when it misses the line fitted without it by more than this many typical misses.
+OUTLIER_CUTOFF = 4.0
+# Floor for the typical miss, in log units (about 2%), so a near-perfect fit does not flag rounding noise.
+_MIN_SCALE = 0.02
+
+
+def _outliers(xs: list[float], ys: list[float]) -> list[int]:
+    """Positions of points far from the fitted line. Each week is judged against a line fitted
+    to all the other weeks, so one stock-out cannot bend the line towards itself and hide.
+    """
+    n = len(xs)
+    if n < 6:
+        return []
+    found = []
+    for i in range(n):
+        rest_x, rest_y = xs[:i] + xs[i + 1:], ys[:i] + ys[i + 1:]
+        if max(rest_x) - min(rest_x) < 1e-9:
+            continue
+        slope, intercept, residual, _ = _line(rest_x, rest_y)
+        scale = max(math.sqrt(residual / (n - 3)), _MIN_SCALE)
+        if abs(ys[i] - (intercept + slope * xs[i])) > OUTLIER_CUTOFF * scale:
+            found.append(i)
+    return found
+
+
+def fit_elasticity(sku: str, prices: Iterable[float], units: Iterable[float], drop_outliers: bool = False) -> Elasticity:
+    """Fit one product. `prices` and `units` are matching weekly observations.
+
+    Weeks far from the fitted line (often a stock-out) are always reported in `flagged`.
+    With `drop_outliers` they are left out and the line is fitted again.
+    """
+    points = [(i, p, u) for i, (p, u) in enumerate(zip(prices, units)) if p > 0 and u > 0]
+    if len(points) < 3:
+        raise ValueError(f"{sku}: need at least 3 weeks with sales, got {len(points)}")
+    xs = [math.log(p) for _, p, _ in points]
+    ys = [math.log(u) for _, _, u in points]
+    flagged = _outliers(xs, ys) if max(xs) - min(xs) > 1e-9 else []
+    names = tuple(points[i][0] for i in flagged)
+    dropped = 0
+    if drop_outliers and flagged and len(points) - len(flagged) >= 3:
+        keep = [i for i in range(len(points)) if i not in set(flagged)]
+        points = [points[i] for i in keep]
+        xs, ys = [xs[i] for i in keep], [ys[i] for i in keep]
+        dropped = len(flagged)
+    n = len(points)
+    mean_y = sum(ys) / n
+    spread_x = sum((x - sum(xs) / n) ** 2 for x in xs)
+    if spread_x < 1e-9:
+        raise ValueError(f"{sku}: the price never changed, so elasticity cannot be measured")
+    slope, intercept, residual, _ = _line(xs, ys)
+    total = sum((y - mean_y) ** 2 for y in ys)
     r_squared = 1 - residual / total if total > 1e-12 else 0.0
-    base_price = max(p for p, _ in points)
+    base_price = max(p for _, p, _ in points)
     base_units = math.exp(intercept + slope * math.log(base_price))
     # Residual variance uses n - 2 because two numbers (slope and intercept) were fitted.
     std_error = math.sqrt(residual / (n - 2) / spread_x)
     half = t_critical(n - 2) * std_error
     return Elasticity(sku, slope, max(0.0, r_squared), n, base_price, base_units,
-                      std_error, slope - half, slope + half)
+                      std_error, slope - half, slope + half, names, dropped)
 
 
 def read_sales(path: str | Path) -> dict[str, tuple[list[float], list[float]]]:
@@ -104,13 +154,25 @@ def read_sales(path: str | Path) -> dict[str, tuple[list[float], list[float]]]:
     return by_sku
 
 
-def fit_all(path: str | Path) -> tuple[list[Elasticity], list[str]]:
+def read_weeks(path: str | Path) -> dict[str, list[str]]:
+    """The week label of each row, per product, in file order. Uses the `week` column when there
+    is one, and the row's place in the product's list (from 1) when there is not.
+    """
+    labels: dict[str, list[str]] = {}
+    for row in _read_rows(path, {"sku"}):
+        if row.get("sku"):
+            rows = labels.setdefault(row["sku"], [])
+            rows.append(row.get("week") or str(len(rows) + 1))
+    return labels
+
+
+def fit_all(path: str | Path, drop_outliers: bool = False) -> tuple[list[Elasticity], list[str]]:
     """Fit every product in a sales file. Returns the fits, and a note for each product skipped."""
     fits: list[Elasticity] = []
     skipped: list[str] = []
     for sku, (prices, units) in read_sales(path).items():
         try:
-            fits.append(fit_elasticity(sku, prices, units))
+            fits.append(fit_elasticity(sku, prices, units, drop_outliers))
         except ValueError as problem:
             skipped.append(str(problem))
     return sorted(fits, key=lambda fit: fit.elasticity), skipped

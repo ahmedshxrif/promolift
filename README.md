@@ -87,6 +87,8 @@ fridge-family-650,0.35
 dryer-heat-pump,0.22
 ```
 
+**Stock-outs.** A week with very low sales at the normal price is usually an empty shelf, not a price effect, and it bends the fit. promolift checks each week against the line fitted to all the other weeks. A week that sits far from that line is named on stderr, for example `flagged: fridge-family-650 week 7 sits far from the fitted line`. By default the week stays in. Add `--drop-outliers` to `fit` or `plan` to leave flagged weeks out and fit again. The JSON output of `fit` gains `flagged_weeks` and `dropped_weeks`. From Python, use `fit_elasticity(..., drop_outliers=True)` or `fit_all(path, drop_outliers=True)`, and read `flagged` and `dropped` on the result. Products with fewer than 6 weeks are never flagged, and a week is never dropped if that would leave fewer than 3.
+
 **Step 3: export.** Both commands take `--format text|markdown|json`. Text is the default. Warnings still go to stderr, so the output on stdout stays clean.
 
 Markdown, for a report:
@@ -141,12 +143,12 @@ The sample data in `examples/` is generated from six products with known elastic
 | dryer-heat-pump | -0.6 | -0.66 |
 
 ```bash
-python -m unittest discover -s tests   # 32 tests
+python -m unittest discover -s tests   # 38 tests
 ```
 
 ## Limits, plainly
 
-- **It assumes the price is what moved sales.** A holiday week, a stock-out or a competitor's promotion will all bend the estimate. Use more weeks, and look at the `fit` column.
+- **It assumes the price is what moved sales.** A holiday week, a stock-out or a competitor's promotion will all bend the estimate. Use more weeks, and look at the `fit` column. promolift flags weeks that sit far from the line, and `--drop-outliers` leaves them out, but it cannot tell a stock-out from any other odd week.
 - **One product at a time.** It doesn't model one product's discount stealing sales from another.
 - **Constant elasticity.** Real products stop responding at some point. Keep `--max-discount` sensible.
 - **Short-term only.** It measures the sales bump during the promotion, not what happens to sales the week after.

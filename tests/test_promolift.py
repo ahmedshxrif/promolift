@@ -2,6 +2,7 @@ import json
 import math
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -187,6 +188,61 @@ class Margins(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         best = {p["sku"]: p["best_discount"] for p in json.loads(result.stdout)["products"]}
         self.assertGreater(best["a"], best["b"])
+
+
+class StockOuts(unittest.TestCase):
+    PRICES = [100, 100, 90, 80, 100, 70, 100, 85, 60, 100, 75, 95, 65, 100, 88, 78, 100, 70, 92, 82]
+
+    def weeks(self, stock_out_at=None):
+        units = [50 * (p / 100) ** -2.5 for p in self.PRICES]
+        if stock_out_at is not None:
+            units[stock_out_at] *= 0.1  # the shelf ran empty: almost nothing sold at the normal price
+        return units
+
+    def test_a_clean_history_flags_nothing(self):
+        fit = fit_elasticity("x", self.PRICES, self.weeks())
+        self.assertEqual(fit.flagged, ())
+
+    def test_one_stock_out_week_is_flagged_and_bends_the_fit(self):
+        fit = fit_elasticity("x", self.PRICES, self.weeks(stock_out_at=6))
+        self.assertEqual(fit.flagged, (6,))
+        self.assertEqual(fit.dropped, 0)
+        self.assertLess(fit.elasticity, -3.0)  # pushed well away from the true -2.5
+
+    def test_dropping_the_stock_out_recovers_the_true_elasticity(self):
+        fit = fit_elasticity("x", self.PRICES, self.weeks(stock_out_at=6), drop_outliers=True)
+        self.assertAlmostEqual(fit.elasticity, -2.5, places=6)
+        self.assertEqual(fit.dropped, 1)
+        self.assertEqual(fit.observations, len(self.PRICES) - 1)
+
+    def test_dropping_changes_nothing_when_nothing_is_flagged(self):
+        plain = fit_elasticity("x", self.PRICES, self.weeks())
+        dropped = fit_elasticity("x", self.PRICES, self.weeks(), drop_outliers=True)
+        self.assertEqual(plain.elasticity, dropped.elasticity)
+
+    def test_the_sample_fit_survives_dropping(self):
+        kept, _ = fit_all(SALES)
+        dropped, _ = fit_all(SALES, drop_outliers=True)
+        for a, b in zip(sorted(kept, key=lambda f: f.sku), sorted(dropped, key=lambda f: f.sku)):
+            self.assertAlmostEqual(a.elasticity, b.elasticity, delta=0.3, msg=a.sku)
+
+    def test_the_command_line_names_the_week_and_drops_it_on_request(self):
+        rows = ["sku,week,price,units"]
+        rows += [f"a,{i + 1},{p},{u:.4f}" for i, (p, u) in enumerate(zip(self.PRICES, self.weeks(stock_out_at=6)))]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "sales.csv"
+            path.write_text("\n".join(rows) + "\n")
+            run = lambda *extra: subprocess.run([sys.executable, "-m", "promolift.cli", "fit", str(path), "--format", "json", *extra],
+                                                capture_output=True, text=True, cwd=ROOT, env={"PYTHONPATH": str(ROOT / "src")})
+            kept, dropped = run(), run("--drop-outliers")
+        self.assertEqual(kept.returncode, 0, kept.stderr)
+        self.assertIn("week 7", kept.stderr)
+        self.assertIn("--drop-outliers", kept.stderr)
+        self.assertEqual(json.loads(kept.stdout)["products"][0]["flagged_weeks"], 1)
+        self.assertIn("left out of the fit", dropped.stderr)
+        product = json.loads(dropped.stdout)["products"][0]
+        self.assertEqual(product["dropped_weeks"], 1)
+        self.assertAlmostEqual(product["elasticity"], -2.5, places=2)
 
 
 class CommandLine(unittest.TestCase):
